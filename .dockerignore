@@ -1,0 +1,12 @@
+target/
+.git/
+.github/
+.DS_Store
+*.log
+*.swp
+*.swo
+*.1pw.json
+fuzz/
+packaging/
+snap/
+Formula/

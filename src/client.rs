@@ -73,11 +73,13 @@ impl DaemonClient {
         caller: impl Into<String>,
     ) -> Result<Self> {
         let endpoint = DaemonEndpoint::parse(endpoint_str)?;
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent("password-manager-mcp-client/0.4.0")
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(120));
+        let http = crate::proxy::apply_proxy(builder)
+            .map_err(|e| OpError::Protocol(format!("failed to configure HTTP proxy: {e}")))?
             .build()
             .map_err(|e| OpError::Protocol(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
