@@ -116,13 +116,19 @@ pub fn dispatch_webhooks(configs: &[WebhookConfig], event: WebhookEvent) {
     }
 
     tokio::spawn(async move {
-        let client = match reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent("password-manager-mcp-webhook/0.4.0")
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .build()
-        {
+            .timeout(Duration::from_secs(10));
+        let builder = match crate::proxy::apply_proxy(builder) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to configure webhook HTTP proxy");
+                return;
+            }
+        };
+        let client = match builder.build() {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to build webhook HTTP client");

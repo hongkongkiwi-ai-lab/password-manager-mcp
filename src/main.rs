@@ -38,6 +38,12 @@ use zeroize::Zeroizing;
     about = "Generic self-hosted password manager (1Password B5 + Bitwarden official & self-hosted/Vaultwarden) MCP secret broker with multi-account support, tiered policy, session leases, webhooks, CLI, MCP stdio, and HTTP/UDS server"
 )]
 struct Cli {
+    /// Outbound HTTP/HTTPS/SOCKS proxy URL (overrides MCP_PROXY, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, SOCKS_PROXY)
+    #[arg(long, global = true)]
+    proxy: Option<String>,
+    /// Comma-separated hosts/domains to bypass proxy (overrides NO_PROXY)
+    #[arg(long, global = true)]
+    no_proxy: Option<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -487,12 +493,21 @@ enum Commands {
         unlock: UnlockArgs,
         #[arg(long, env = "OP1_BIND", default_value = "127.0.0.1:8787")]
         bind: SocketAddr,
+        /// Listen host IP override (combines with --port or --bind port)
+        #[arg(long, env = "MCP_HOST")]
+        host: Option<String>,
+        /// Listen port override (combines with --host or --bind IP)
+        #[arg(long, env = "MCP_PORT")]
+        port: Option<u16>,
         /// Optional Unix domain socket path (mode 0600, zero network exposure; overrides --bind on Unix)
         #[arg(long, env = "OP1_SOCKET")]
         socket: Option<PathBuf>,
         /// Global admin API token (accepts Bearer or X-API-Key; also supports scoped [[api_tokens]] in policy.toml)
         #[arg(long, env = "OP1_API_TOKEN")]
         token: Option<String>,
+        /// Alias for --token using standard MCP_API_KEY env var
+        #[arg(long, env = "MCP_API_KEY")]
+        api_key: Option<String>,
         /// Read global API token from a file
         #[arg(long, env = "OP1_API_TOKEN_FILE")]
         token_file: Option<PathBuf>,
@@ -1429,6 +1444,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    password_manager_mcp::proxy::set_cli_overrides(cli.proxy, cli.no_proxy);
     match cli.command {
         Commands::InitDemo {
             out,
@@ -2190,21 +2206,36 @@ async fn main() -> Result<()> {
         Commands::Serve {
             unlock,
             bind,
+            host,
+            port,
             socket,
             token,
+            api_key,
             token_file,
             token_cmd,
             trust_proxy_header,
             trusted_proxy_cidrs,
             allow_unauthenticated,
         } => {
+            let effective_bind = if host.is_some() || port.is_some() {
+                let ip: std::net::IpAddr = match host {
+                    Some(h) => h
+                        .parse()
+                        .with_context(|| format!("invalid --host IP address '{h}'"))?,
+                    None => bind.ip(),
+                };
+                SocketAddr::new(ip, port.unwrap_or(bind.port()))
+            } else {
+                bind
+            };
+            let direct_token = token.or(api_key);
             let resolved_token = resolve_secret(&SecretResolutionInput {
                 label: "OP1_API_TOKEN",
                 slot: CredentialSlot::ApiToken,
                 account: &unlock.email,
                 file: token_file.as_deref(),
                 cmd: token_cmd.as_deref(),
-                direct: token.as_deref(),
+                direct: direct_token.as_deref(),
                 use_keychain: unlock.keychain,
                 keychain_service: &unlock.keychain_service,
                 prompt_if_missing: false,
@@ -2237,17 +2268,17 @@ async fn main() -> Result<()> {
                     bail!("--socket is only supported on Unix platforms");
                 }
             } else {
-                if !bind.ip().is_loopback()
+                if !effective_bind.ip().is_loopback()
                     && resolved_token.is_none()
                     && !has_scoped_tokens
                     && (trust_proxy_header.is_none() || state.trusted_proxy_cidrs.is_empty())
                     && !allow_unauthenticated
                 {
                     bail!(
-                        "refusing to bind to non-loopback address {bind} without --token (OP1_API_TOKEN), [[api_tokens]] in policy.toml, or --trust-proxy-header together with --trusted-proxy-cidrs; pass --allow-unauthenticated to override"
+                        "refusing to bind to non-loopback address {effective_bind} without --token (OP1_API_TOKEN), --api-key (MCP_API_KEY), [[api_tokens]] in policy.toml, or --trust-proxy-header together with --trusted-proxy-cidrs; pass --allow-unauthenticated to override"
                     );
                 }
-                serve(bind, state).await?;
+                serve(effective_bind, state).await?;
             }
         }
         Commands::Auth { action } => match action {

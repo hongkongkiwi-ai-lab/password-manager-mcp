@@ -807,12 +807,15 @@ async fn dispatch_tool(
                 ),
                 None => None,
             };
-            let client = reqwest::Client::builder()
-                .user_agent("password-manager-mcp/0.4.0")
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .map_err(|e| format!("http client error: {e}"))?;
+            let client = crate::proxy::apply_proxy(
+                reqwest::Client::builder()
+                    .user_agent("password-manager-mcp/0.4.0")
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(15)),
+            )
+            .map_err(|e| format!("http client proxy error: {e}"))?
+            .build()
+            .map_err(|e| format!("http client error: {e}"))?;
             let req_method = reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|_| format!("invalid HTTP method: {method}"))?;
             let mut req = client.request(req_method, url);

@@ -122,16 +122,19 @@ pub struct B5Client {
 impl B5Client {
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
+        let builder = Client::builder()
+            .user_agent("password-manager-mcp/0.4.0")
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30));
+        let http = crate::proxy::apply_proxy(builder)
+            .expect("valid proxy configuration")
+            .build()
+            .expect("reqwest client");
         Self {
             base_url,
-            http: Client::builder()
-                .user_agent("password-manager-mcp/0.4.0")
-                .min_tls_version(reqwest::tls::Version::TLS_1_2)
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("reqwest client"),
+            http,
             session: None,
         }
     }

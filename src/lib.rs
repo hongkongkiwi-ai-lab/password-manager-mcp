@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod otp;
 pub mod policy;
 pub mod protocol;
+pub mod proxy;
 pub mod risk;
 pub mod server;
 pub mod service;

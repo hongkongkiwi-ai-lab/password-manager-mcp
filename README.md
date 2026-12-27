@@ -406,6 +406,101 @@ password-manager-mcp sync \
 
 ---
 
+## Outbound Proxy Support
+
+All outbound HTTP/HTTPS/SOCKS requests (1Password B5 sync, Bitwarden/Vaultwarden API, daemon client, webhooks, AI risk model, and `pm_http_request`) honor unified proxy configuration with strict precedence:
+
+1. **CLI flags (highest precedence):** `--proxy <URL>` and `--no-proxy <LIST>` (global flags accepted before or after any subcommand)
+2. **`MCP_PROXY`:** routes all schemes (`http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, `socks4a://`)
+3. **Standard environment variables (uppercase checked before lowercase):** `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, `NO_PROXY`
+
+When both `--proxy` and any proxy environment variable are set, or both `--no-proxy` and `NO_PROXY`/`no_proxy` are set, the CLI flag wins and a redacted warning is printed to `stderr` (never `stdout`, preserving MCP stdio JSON-RPC framing). Any `user:pass@` credentials in proxy URLs are redacted before logging or returning errors.
+
+```bash
+# Route outbound traffic through a SOCKS5 or HTTP proxy via CLI flag
+password-manager-mcp --proxy socks5h://127.0.0.1:1080 --no-proxy "localhost,127.0.0.1" serve \
+  --snapshot ./vault.1pw.json --email dev@example.com --password-file ./pw.txt --secret-key-file ./sk.txt
+
+# Or configure via environment variables
+MCP_PROXY=http://proxy.internal:8080 NO_PROXY=localhost,127.0.0.1 \
+  password-manager-mcp mcp-stdio --snapshot ./vault.1pw.json --email dev@example.com --keychain
+```
+
+---
+
+## Hosting Modes
+
+`password-manager-mcp` supports four deployment modes from the same binary:
+
+### 1. CLI
+
+Direct local execution for vault inspection, secret injection, and policy management:
+
+```bash
+password-manager-mcp vaults --snapshot ./vault.1pw.json --email dev@example.com --keychain
+```
+
+### 2. MCP stdio
+
+Standard JSON-RPC over `stdin`/`stdout` for local MCP clients (Claude Desktop, Cursor, Claude Code, T3 Code):
+
+```bash
+password-manager-mcp mcp-stdio --snapshot ./vault.1pw.json --email dev@example.com --keychain
+```
+
+### 3. MCP Streamable HTTP
+
+Serves `/mcp` (Streamable HTTP JSON-RPC 2.0 + SSE), `/health`, `/readyz`, `/ui`, and `/api/v1/*`:
+
+```bash
+password-manager-mcp serve \
+  --host 0.0.0.0 \
+  --port 8787 \
+  --api-key "$MCP_API_KEY" \
+  --snapshot ./vault.1pw.json \
+  --email dev@example.com \
+  --password-file ./pw.txt \
+  --secret-key-file ./sk.txt
+```
+
+`--host` (`MCP_HOST`), `--port` (`MCP_PORT`), and `--api-key` (`MCP_API_KEY`) work alongside the existing `--bind` (`OP1_BIND`) and `--token` (`OP1_API_TOKEN`) options.
+
+### 4. Container (Docker & Apple Container)
+
+The multi-arch OCI `Dockerfile` builds a minimal non-root (`10001:10001`) `debian:bookworm-slim` image for both `linux/amd64` and `linux/arm64`.
+
+**Docker:**
+
+```bash
+docker build -t password-manager-mcp:local .
+docker run --rm -p 8787:8787 \
+  -e MCP_API_KEY="change-me" \
+  -e OP1_EMAIL="dev@example.com" \
+  -e OP1_PASSWORD="demo-password" \
+  -e OP1_SECRET_KEY="A3-..." \
+  -v "$PWD/vault.1pw.json:/data/vault.1pw.json:ro" \
+  password-manager-mcp:local \
+  serve --host 0.0.0.0 --port 8787 --snapshot /data/vault.1pw.json
+```
+
+**Apple Container (macOS):**
+
+```bash
+container build -t password-manager-mcp:local .
+container run --rm -p 8787:8787 \
+  -e MCP_API_KEY="change-me" \
+  -e OP1_EMAIL="dev@example.com" \
+  -e OP1_PASSWORD="demo-password" \
+  -e OP1_SECRET_KEY="A3-..." \
+  -v "$PWD/vault.1pw.json:/data/vault.1pw.json:ro" \
+  password-manager-mcp:local \
+  serve --host 0.0.0.0 --port 8787 --snapshot /data/vault.1pw.json
+```
+
+Verify liveness with `curl -fsS http://127.0.0.1:8787/health`.
+
+---
+
 ## Development & Verification
 
 ```bash

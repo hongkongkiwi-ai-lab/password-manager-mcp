@@ -373,11 +373,12 @@ async fn query_fast_model(
     ctx: &RiskContext<'_>,
 ) -> std::result::Result<(u8, String), String> {
     crate::webhook::resolve_and_validate_url(url, true).await?;
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent("password-manager-mcp-risk/0.4.0")
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(timeout_ms.min(5000)))
-        .timeout(Duration::from_millis(timeout_ms.clamp(200, 10_000)))
+        .timeout(Duration::from_millis(timeout_ms.clamp(200, 10_000)));
+    let client = crate::proxy::apply_proxy(builder)?
         .build()
         .map_err(|e| e.to_string())?;
 
