@@ -2253,7 +2253,7 @@ async fn main() -> Result<()> {
 
             let broker = build_unlocked_broker(&unlock).await?;
             let has_scoped_tokens = !broker.policy().config().api_tokens.is_empty();
-            let state = AppState::new(broker, resolved_token.clone())
+            let state = AppState::new(broker, resolved_token.clone())?
                 .with_proxy_header(trust_proxy_header.clone())
                 .with_trusted_proxy_cidrs(parsed_cidrs);
 

@@ -120,11 +120,14 @@ pub struct B5Client {
 }
 
 impl B5Client {
-    pub fn new(base_url: impl Into<String>) -> Self {
+    pub fn new(base_url: impl Into<String>) -> Result<Self> {
         Self::new_with_proxy(base_url, &crate::proxy::ProxyConfig::from_env())
     }
 
-    pub fn new_with_proxy(base_url: impl Into<String>, proxy: &crate::proxy::ProxyConfig) -> Self {
+    pub fn new_with_proxy(
+        base_url: impl Into<String>,
+        proxy: &crate::proxy::ProxyConfig,
+    ) -> Result<Self> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let builder = Client::builder()
             .user_agent("password-manager-mcp/0.4.0")
@@ -134,14 +137,14 @@ impl B5Client {
             .timeout(Duration::from_secs(30));
         let http = proxy
             .apply(builder)
-            .expect("valid proxy configuration")
+            .map_err(|e| OpError::Protocol(format!("invalid proxy configuration: {e}")))?
             .build()
-            .expect("reqwest client");
-        Self {
+            .map_err(|e| OpError::Protocol(format!("failed to build B5 HTTP client: {e}")))?;
+        Ok(Self {
             base_url,
             http,
             session: None,
-        }
+        })
     }
 
     pub fn base_url(&self) -> &str {

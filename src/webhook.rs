@@ -116,28 +116,8 @@ pub fn dispatch_webhooks(configs: &[WebhookConfig], event: WebhookEvent) {
     }
 
     tokio::spawn(async move {
-        let builder = reqwest::Client::builder()
-            .user_agent("password-manager-mcp-webhook/0.4.0")
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10));
-        let builder = match crate::proxy::apply_proxy(builder) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(error = %e, "Failed to configure webhook HTTP proxy");
-                return;
-            }
-        };
-        let client = match builder.build() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "Failed to build webhook HTTP client");
-                return;
-            }
-        };
-
         for cfg in targets {
-            if let Err(e) = send_single(&client, &cfg, &event).await {
+            if let Err(e) = send_single(&cfg, &event).await {
                 tracing::warn!(
                     webhook = %cfg.name,
                     kind = ?cfg.kind,
@@ -148,6 +128,44 @@ pub fn dispatch_webhooks(configs: &[WebhookConfig], event: WebhookEvent) {
             }
         }
     });
+}
+
+/// Build a `reqwest::Client` pinned to pre-validated DNS `addrs` for `host`,
+/// eliminating DNS-rebinding / TOCTOU SSRF windows between validation and connection.
+pub fn build_pinned_client(
+    user_agent: &str,
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> std::result::Result<reqwest::Client, String> {
+    build_pinned_client_inner(user_agent, host, addrs, connect_timeout, timeout, true)
+}
+
+fn build_pinned_client_inner(
+    user_agent: &str,
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+    connect_timeout: Duration,
+    timeout: Duration,
+    use_proxy: bool,
+) -> std::result::Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(timeout);
+    if !addrs.is_empty() {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    let builder = if use_proxy {
+        crate::proxy::apply_proxy(builder)?
+    } else {
+        builder.no_proxy()
+    };
+    builder
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
 
 fn format_summary(ev: &WebhookEvent) -> String {
@@ -292,12 +310,15 @@ pub async fn resolve_and_validate_url(
     Ok((host, addrs))
 }
 
-async fn send_single(
-    client: &reqwest::Client,
-    cfg: &WebhookConfig,
-    ev: &WebhookEvent,
-) -> std::result::Result<(), String> {
-    let (_host, _addrs) = resolve_and_validate_url(&cfg.url, cfg.allow_private).await?;
+async fn send_single(cfg: &WebhookConfig, ev: &WebhookEvent) -> std::result::Result<(), String> {
+    let (host, addrs) = resolve_and_validate_url(&cfg.url, cfg.allow_private).await?;
+    let client = build_pinned_client(
+        "password-manager-mcp-webhook/0.4.0",
+        &host,
+        &addrs,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )?;
     let req = match cfg.kind {
         WebhookKind::Generic => {
             let body = serde_json::to_vec(ev).map_err(|e| e.to_string())?;
@@ -395,5 +416,69 @@ mod tests {
         assert!(sig1.starts_with("sha256="));
         assert_eq!(sig1, sig2);
         assert_ne!(sig1, sig3);
+    }
+
+    #[tokio::test]
+    async fn resolve_and_validate_url_blocks_private_and_metadata_ips() {
+        assert!(
+            resolve_and_validate_url("http://127.0.0.1:8080/hook", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_url("http://169.254.169.254/latest/meta-data/", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_url("http://169.254.169.254/latest/meta-data/", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_url("http://localhost:8080/hook", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_and_validate_url("http://10.0.0.1/internal", false)
+                .await
+                .is_err()
+        );
+        let (host, addrs) = resolve_and_validate_url("http://127.0.0.1:8080/hook", true)
+            .await
+            .expect("loopback allowed with allow_private=true");
+        assert_eq!(host, "127.0.0.1");
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|a| a.ip().is_loopback()));
+    }
+
+    #[tokio::test]
+    async fn build_pinned_client_routes_directly_to_pinned_socket_addr() {
+        use axum::{Router, routing::get};
+        let app = Router::new().route("/ping", get(|| async { "pinned-ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = build_pinned_client_inner(
+            "pm-test/0.1",
+            "pinned.invalid",
+            &[addr],
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+            false,
+        )
+        .expect("pinned client builds");
+        let resp = client
+            .get(format!("http://pinned.invalid:{}/ping", addr.port()))
+            .send()
+            .await
+            .expect("pinned request succeeds without DNS lookup");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "pinned-ok");
+        srv.abort();
     }
 }

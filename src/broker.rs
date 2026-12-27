@@ -364,7 +364,7 @@ impl VaultBroker {
         let endpoints =
             crate::protocol::bitwarden::BitwardenEndpoints::resolve(server_url, None, None);
         let proxy = self.account_proxy_config(account_name);
-        let mut client = BitwardenClient::new_with_proxy(endpoints.clone(), &proxy);
+        let mut client = BitwardenClient::new_with_proxy(endpoints.clone(), &proxy)?;
         let kdf = client.prelogin(email).await?;
         let device_id = Self::persistent_device_id(email, endpoints.server_url.as_str());
         client
@@ -562,7 +562,7 @@ impl VaultBroker {
                 default_acct.and_then(|a| a.no_proxy.as_deref()),
             )
         };
-        let mut client = B5Client::new_with_proxy(base_url, &proxy);
+        let mut client = B5Client::new_with_proxy(base_url, &proxy)?;
         client.authenticate(auk).await?;
         let account = client.fetch_account().await?;
 
