@@ -1,12 +1,18 @@
-# password-manager-mcp
+![Secrets  /  MCP · Vault access](https://raw.githubusercontent.com/hongkongkiwi-ai-lab/password-manager-mcp/main/.github/readme.svg)
+
+# Password Manager MCP
 
 [![CI](https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/actions/workflows/ci.yml)
 [![Release](https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-ai-lab/password-manager-mcp/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Self-hosted, multi-provider password manager client and [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) secret broker written in Rust.**
+**Give an agent time-limited access to selected vault items in 1Password or Bitwarden. Choose which operations require approval.**
 
-One daemon, many providers, many agents. `password-manager-mcp` speaks **1Password** (undocumented B5 protocol: 2SKD, SRP-4096, AES-256-GCM) and **Bitwarden** (official cloud **and** self-hosted / Vaultwarden), supports **multiple accounts of either**, and replaces repetitive per-shell Touch ID prompts with a single memory-hardened, policy-governed local broker featuring **scoped session leases**, **deterministic + fast-model AI risk guardrails**, **blind secret injection**, **live TOTP / SSH key / Secure Note support**, and **tamper-evident SHA-256 audit logs**.
+[Install](#installation) · [Demo vault](#60-second-quickstart) · [Policy](#risk-guardrails-tiered-policy--approvals) · [Security](SECURITY.md)
+
+Start with the demo vault and a read-only policy. For a process that needs a secret, review `BlindInject` and the command policy before connecting a real account.
+
+`password-manager-mcp` speaks **1Password** (undocumented B5 protocol: 2SKD, SRP-4096, AES-256-GCM) and **Bitwarden** (official cloud **and** self-hosted / Vaultwarden), supports **multiple accounts of either**, and replaces repetitive per-shell Touch ID prompts with a single memory-hardened, policy-governed local broker featuring **scoped session leases**, **deterministic + fast-model AI risk guardrails**, **blind secret injection**, **live TOTP / SSH key / Secure Note support**, and **tamper-evident SHA-256 audit logs**.
 
 > **Disclaimer:** This project is **unofficial** and is **not** affiliated with, endorsed by, or supported by 1Password (AgileBits Inc.) or Bitwarden Inc. Read [SECURITY.md](SECURITY.md) before deploying with real credentials.
 
