@@ -226,6 +226,7 @@ impl VaultBroker {
             email: Some(email.to_string()),
             server_url: Some(snapshot.server_url.clone()),
             source: Some(source.clone()),
+            proxy: self.redacted_account_proxy(account_name),
             vault_count: vaults.len(),
             item_count: items.len(),
             expires_in_secs: self.session_ttl.map(|d| d.as_secs()),
@@ -362,7 +363,8 @@ impl VaultBroker {
     ) -> Result<(AccountSummary, BitwardenSnapshot)> {
         let endpoints =
             crate::protocol::bitwarden::BitwardenEndpoints::resolve(server_url, None, None);
-        let mut client = BitwardenClient::new(endpoints.clone());
+        let proxy = self.account_proxy_config(account_name);
+        let mut client = BitwardenClient::new_with_proxy(endpoints.clone(), &proxy);
         let kdf = client.prelogin(email).await?;
         let device_id = Self::persistent_device_id(email, endpoints.server_url.as_str());
         client
@@ -427,6 +429,7 @@ impl VaultBroker {
             email: None,
             server_url: None,
             source: Some(source.clone()),
+            proxy: self.redacted_account_proxy(account_name),
             vault_count: vaults.len(),
             item_count: items.len(),
             expires_in_secs: self.session_ttl.map(|d| d.as_secs()),
@@ -448,6 +451,31 @@ impl VaultBroker {
         Ok(summary)
     }
 
+    fn account_proxy_config(&self, account_name: &str) -> crate::proxy::ProxyConfig {
+        let acct = self
+            .policy
+            .config()
+            .accounts
+            .iter()
+            .find(|a| a.name == account_name);
+        crate::proxy::ProxyConfig::for_account(
+            acct.and_then(|a| a.proxy.as_deref()),
+            acct.and_then(|a| a.no_proxy.as_deref()),
+        )
+    }
+
+    fn redacted_account_proxy(&self, account_name: &str) -> Option<String> {
+        self.policy
+            .config()
+            .accounts
+            .iter()
+            .find(|a| a.name == account_name)
+            .and_then(|a| a.proxy.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::proxy::redact_proxy_url)
+    }
+
     /// List summaries of all unlocked accounts (both primary default and named multi-account backends).
     pub async fn list_accounts(&self) -> Vec<AccountSummary> {
         self.evict_if_expired().await;
@@ -461,6 +489,7 @@ impl VaultBroker {
                 email: None,
                 server_url: None,
                 source: Some(st.source.clone()),
+                proxy: self.redacted_account_proxy(&st.account_name),
                 vault_count: st.vaults.len(),
                 item_count: st.items.len(),
                 expires_in_secs: st
@@ -479,6 +508,7 @@ impl VaultBroker {
                 email: None,
                 server_url: None,
                 source: Some(st.source.clone()),
+                proxy: self.redacted_account_proxy(name),
                 vault_count: st.vaults.len(),
                 item_count: st.items.len(),
                 expires_in_secs: st
@@ -501,7 +531,38 @@ impl VaultBroker {
         base_url: &str,
         auk: &AccountUnlockKey,
     ) -> Result<(BrokerStatus, EncryptedSnapshot)> {
-        let mut client = B5Client::new(base_url);
+        self.unlock_from_b5_for_account(None, base_url, auk).await
+    }
+
+    /// Authenticate against a live 1Password B5 server using an optional named account's proxy config.
+    pub async fn unlock_from_b5_for_account(
+        &self,
+        account_name: Option<&str>,
+        base_url: &str,
+        auk: &AccountUnlockKey,
+    ) -> Result<(BrokerStatus, EncryptedSnapshot)> {
+        let proxy = if let Some(name) = account_name {
+            self.account_proxy_config(name)
+        } else {
+            let default_acct = self
+                .policy
+                .config()
+                .accounts
+                .iter()
+                .find(|a| a.default)
+                .or_else(|| {
+                    self.policy
+                        .config()
+                        .accounts
+                        .iter()
+                        .find(|a| a.name == "default")
+                });
+            crate::proxy::ProxyConfig::for_account(
+                default_acct.and_then(|a| a.proxy.as_deref()),
+                default_acct.and_then(|a| a.no_proxy.as_deref()),
+            )
+        };
+        let mut client = B5Client::new_with_proxy(base_url, &proxy);
         client.authenticate(auk).await?;
         let account = client.fetch_account().await?;
 

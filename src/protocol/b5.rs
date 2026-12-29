@@ -121,6 +121,10 @@ pub struct B5Client {
 
 impl B5Client {
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::new_with_proxy(base_url, &crate::proxy::ProxyConfig::from_env())
+    }
+
+    pub fn new_with_proxy(base_url: impl Into<String>, proxy: &crate::proxy::ProxyConfig) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let builder = Client::builder()
             .user_agent("password-manager-mcp/0.4.0")
@@ -128,7 +132,8 @@ impl B5Client {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30));
-        let http = crate::proxy::apply_proxy(builder)
+        let http = proxy
+            .apply(builder)
             .expect("valid proxy configuration")
             .build()
             .expect("reqwest client");
