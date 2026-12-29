@@ -79,6 +79,12 @@ pub struct AccountConfig {
     /// Mark as the default account when URI/request omits an account name.
     #[serde(default)]
     pub default: bool,
+    /// Optional per-account outbound proxy URL (e.g. `socks5h://127.0.0.1:1080`, `http://proxy:8080`, or `"direct"`/`"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Optional per-account comma-separated NO_PROXY host/domain bypass list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -97,6 +103,9 @@ pub struct AccountSummary {
     pub server_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Redacted per-account proxy URL (credentials stripped) if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     pub vault_count: usize,
     pub item_count: usize,
     pub is_default: bool,

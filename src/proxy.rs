@@ -125,6 +125,11 @@ where
     }
 }
 
+/// Returns `true` when `raw` is a case-insensitive `"direct"` or `"none"` bypass sentinel.
+pub fn is_direct_proxy(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "direct" | "none")
+}
+
 /// Redact `user:pass@` credentials from a proxy URL before logging or returning errors.
 pub fn redact_proxy_url(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -154,10 +159,28 @@ pub struct ProxyConfig {
 impl ProxyConfig {
     /// Load configuration from process CLI overrides + environment variables.
     pub fn from_env() -> Self {
+        Self::for_account(None, None)
+    }
+
+    /// Resolve proxy configuration for a specific account/vault.
+    ///
+    /// Precedence (highest to lowest):
+    /// 1. Per-account override (`account_proxy` / `account_no_proxy`)
+    /// 2. CLI `--proxy` / `--no-proxy` flags
+    /// 3. `MCP_PROXY` environment variable
+    /// 4. Standard proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, `NO_PROXY`)
+    ///
+    /// Passing `"direct"` or `"none"` (case-insensitive) at any tier explicitly disables all
+    /// outbound proxies and ignores lower-precedence proxy settings.
+    pub fn for_account(account_proxy: Option<&str>, account_no_proxy: Option<&str>) -> Self {
         let overrides = cli_overrides();
-        Self::from_sources(overrides.proxy, overrides.no_proxy, |key| {
-            std::env::var(key).ok()
-        })
+        Self::for_account_with_sources(
+            account_proxy,
+            account_no_proxy,
+            overrides.proxy.as_deref(),
+            overrides.no_proxy.as_deref(),
+            |key| std::env::var(key).ok(),
+        )
     }
 
     /// Deterministic constructor for unit tests and custom env lookups.
@@ -169,14 +192,62 @@ impl ProxyConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let cli_proxy = normalize_opt(cli_proxy);
-        let cli_no_proxy = normalize_opt(cli_no_proxy);
-        let no_proxy = cli_no_proxy.or_else(|| env_first(NO_PROXY_ENV_VARS, &lookup));
+        Self::for_account_with_sources(
+            None,
+            None,
+            cli_proxy.as_deref(),
+            cli_no_proxy.as_deref(),
+            lookup,
+        )
+    }
+
+    /// Deterministic per-account constructor for unit tests and custom env lookups.
+    pub fn for_account_with_sources<F>(
+        account_proxy: Option<&str>,
+        account_no_proxy: Option<&str>,
+        cli_proxy: Option<&str>,
+        cli_no_proxy: Option<&str>,
+        lookup: F,
+    ) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let account_proxy = normalize_opt(account_proxy.map(str::to_string));
+        let account_no_proxy = normalize_opt(account_no_proxy.map(str::to_string));
+        let cli_proxy = normalize_opt(cli_proxy.map(str::to_string));
+        let cli_no_proxy = normalize_opt(cli_no_proxy.map(str::to_string));
+        let no_proxy = account_no_proxy
+            .or(cli_no_proxy)
+            .or_else(|| env_first(NO_PROXY_ENV_VARS, &lookup));
         let insecure_tls = env_first(&["MCP_PROXY_INSECURE"], &lookup)
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        if let Some(explicit) = account_proxy {
+            if is_direct_proxy(&explicit) {
+                return Self {
+                    insecure_tls,
+                    ..Self::default()
+                };
+            }
+            return Self {
+                explicit_all: Some(explicit),
+                http_proxy: None,
+                https_proxy: None,
+                all_proxy: None,
+                socks_proxy: None,
+                no_proxy,
+                insecure_tls,
+            };
+        }
+
         if let Some(explicit) = cli_proxy {
+            if is_direct_proxy(&explicit) {
+                return Self {
+                    insecure_tls,
+                    ..Self::default()
+                };
+            }
             return Self {
                 explicit_all: Some(explicit),
                 http_proxy: None,
@@ -189,6 +260,12 @@ impl ProxyConfig {
         }
 
         if let Some(mcp_proxy) = env_first(&["MCP_PROXY"], &lookup) {
+            if is_direct_proxy(&mcp_proxy) {
+                return Self {
+                    insecure_tls,
+                    ..Self::default()
+                };
+            }
             return Self {
                 explicit_all: Some(mcp_proxy),
                 http_proxy: None,
@@ -202,10 +279,14 @@ impl ProxyConfig {
 
         Self {
             explicit_all: None,
-            http_proxy: env_first(&["HTTP_PROXY", "http_proxy"], &lookup),
-            https_proxy: env_first(&["HTTPS_PROXY", "https_proxy"], &lookup),
-            all_proxy: env_first(&["ALL_PROXY", "all_proxy"], &lookup),
-            socks_proxy: env_first(&["SOCKS_PROXY", "socks_proxy"], &lookup),
+            http_proxy: env_first(&["HTTP_PROXY", "http_proxy"], &lookup)
+                .filter(|v| !is_direct_proxy(v)),
+            https_proxy: env_first(&["HTTPS_PROXY", "https_proxy"], &lookup)
+                .filter(|v| !is_direct_proxy(v)),
+            all_proxy: env_first(&["ALL_PROXY", "all_proxy"], &lookup)
+                .filter(|v| !is_direct_proxy(v)),
+            socks_proxy: env_first(&["SOCKS_PROXY", "socks_proxy"], &lookup)
+                .filter(|v| !is_direct_proxy(v)),
             no_proxy,
             insecure_tls,
         }
@@ -226,12 +307,14 @@ impl ProxyConfig {
             .and_then(reqwest::NoProxy::from_string);
 
         if let Some(url) = &self.explicit_all {
-            let mut proxy = reqwest::Proxy::all(url)
-                .map_err(|e| format!("invalid proxy URL ({}): {e}", redact_proxy_url(url)))?;
-            if let Some(np) = no_proxy.clone() {
-                proxy = proxy.no_proxy(Some(np));
+            if !is_direct_proxy(url) {
+                let mut proxy = reqwest::Proxy::all(url)
+                    .map_err(|e| format!("invalid proxy URL ({}): {e}", redact_proxy_url(url)))?;
+                if let Some(np) = no_proxy.clone() {
+                    proxy = proxy.no_proxy(Some(np));
+                }
+                builder = builder.proxy(proxy);
             }
-            builder = builder.proxy(proxy);
         } else {
             if let Some(url) = &self.https_proxy {
                 let mut proxy = reqwest::Proxy::https(url)
@@ -415,5 +498,90 @@ mod tests {
             captured.starts_with("GET http://example.test/hello HTTP/1.1"),
             "expected proxy request line, got: {captured}"
         );
+    }
+
+    #[test]
+    fn direct_and_none_bypass_all_proxies_case_insensitively() {
+        let env = env_map(&[
+            ("MCP_PROXY", "http://mcp.proxy:8080"),
+            ("HTTP_PROXY", "http://env.proxy:8081"),
+            ("HTTPS_PROXY", "http://env.proxy:8082"),
+            ("NO_PROXY", "localhost"),
+        ]);
+
+        for sentinel in ["direct", "DIRECT", "Direct", "none", "NONE", " None "] {
+            let cfg = ProxyConfig::for_account_with_sources(
+                Some(sentinel),
+                None,
+                Some("http://cli.proxy:9090"),
+                None,
+                |k| env.get(k).cloned(),
+            );
+            assert!(cfg.explicit_all.is_none());
+            assert!(cfg.http_proxy.is_none());
+            assert!(cfg.https_proxy.is_none());
+            assert!(cfg.all_proxy.is_none());
+            assert!(cfg.socks_proxy.is_none());
+            assert!(cfg.apply(reqwest::Client::builder()).is_ok());
+
+            let cfg_cli =
+                ProxyConfig::from_sources(Some(sentinel.into()), None, |k| env.get(k).cloned());
+            assert!(cfg_cli.explicit_all.is_none());
+            assert!(cfg_cli.http_proxy.is_none());
+        }
+
+        let env_direct = env_map(&[
+            ("MCP_PROXY", "DIRECT"),
+            ("HTTP_PROXY", "http://env.proxy:8081"),
+        ]);
+        let cfg_mcp = ProxyConfig::from_sources(None, None, |k| env_direct.get(k).cloned());
+        assert!(cfg_mcp.explicit_all.is_none());
+        assert!(cfg_mcp.http_proxy.is_none());
+    }
+
+    #[test]
+    fn for_account_precedence_account_over_cli_over_env() {
+        let env = env_map(&[
+            ("MCP_PROXY", "http://mcp.proxy:8080"),
+            ("HTTP_PROXY", "http://env.proxy:8081"),
+            ("NO_PROXY", "env.local"),
+        ]);
+
+        // 1. Account overrides CLI and env
+        let cfg = ProxyConfig::for_account_with_sources(
+            Some("socks5h://acct.proxy:1080"),
+            Some("acct.local"),
+            Some("http://cli.proxy:9090"),
+            Some("cli.local"),
+            |k| env.get(k).cloned(),
+        );
+        assert_eq!(
+            cfg.explicit_all.as_deref(),
+            Some("socks5h://acct.proxy:1080")
+        );
+        assert_eq!(cfg.no_proxy.as_deref(), Some("acct.local"));
+
+        // 2. No account proxy -> falls back to CLI, while account no_proxy still wins
+        let cfg_cli = ProxyConfig::for_account_with_sources(
+            None,
+            Some("acct.local"),
+            Some("http://cli.proxy:9090"),
+            Some("cli.local"),
+            |k| env.get(k).cloned(),
+        );
+        assert_eq!(
+            cfg_cli.explicit_all.as_deref(),
+            Some("http://cli.proxy:9090")
+        );
+        assert_eq!(cfg_cli.no_proxy.as_deref(), Some("acct.local"));
+
+        // 3. Neither account nor CLI -> falls back to env
+        let cfg_env =
+            ProxyConfig::for_account_with_sources(None, None, None, None, |k| env.get(k).cloned());
+        assert_eq!(
+            cfg_env.explicit_all.as_deref(),
+            Some("http://mcp.proxy:8080")
+        );
+        assert_eq!(cfg_env.no_proxy.as_deref(), Some("env.local"));
     }
 }
