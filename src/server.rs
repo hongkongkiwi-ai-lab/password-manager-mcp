@@ -53,7 +53,7 @@ impl AuthRateLimiter {
     pub const BLOCK: Duration = Duration::from_secs(300);
 
     fn is_blocked(&self, ip: &IpAddr) -> bool {
-        let mut guard = self.failures.lock().unwrap();
+        let mut guard = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune(&mut guard, ip);
         let blocked = guard
             .get(ip)
@@ -67,7 +67,7 @@ impl AuthRateLimiter {
     }
 
     fn record_failure(&self, ip: &IpAddr) {
-        let mut guard = self.failures.lock().unwrap();
+        let mut guard = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune(&mut guard, ip);
         let entry = guard.entry(*ip).or_default();
         entry.0.push_back(Instant::now());
@@ -82,7 +82,10 @@ impl AuthRateLimiter {
     }
 
     fn record_success(&self, ip: &IpAddr) {
-        self.failures.lock().unwrap().remove(ip);
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(ip);
     }
 
     fn prune(map: &mut std::sync::MutexGuard<'_, HashMap<IpAddr, FailureLog>>, ip: &IpAddr) {
@@ -111,27 +114,55 @@ pub struct AppState {
     pub auth_limiter: Arc<AuthRateLimiter>,
     /// Process start time (for uptime metrics).
     pub started: std::time::Instant,
-    /// MCP 2025-06-18 session ids issued via `Mcp-Session-Id`.
-    pub mcp_sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// MCP 2025-06-18 session ids issued via `Mcp-Session-Id`, mapped to last-activity time.
+    pub mcp_sessions: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
     /// Server -> SSE notification hub (approval requests etc.).
     pub mcp_events: tokio::sync::broadcast::Sender<Value>,
 }
 
 impl AppState {
-    pub fn new(broker: VaultBroker, api_token: Option<String>) -> Self {
+    pub const MAX_MCP_SESSIONS: usize = 1024;
+    pub const MCP_SESSION_TTL: Duration = Duration::from_secs(3600);
+
+    pub fn new(broker: VaultBroker, api_token: Option<String>) -> crate::error::Result<Self> {
         let named = broker.policy().config().api_tokens.clone();
-        let tokens = TokenVerifier::new(api_token.as_deref(), &named)
-            .expect("valid api_tokens configuration");
-        Self {
+        let tokens = TokenVerifier::new(api_token.as_deref(), &named)?;
+        Ok(Self {
             broker,
             tokens: Arc::new(tokens),
             trust_proxy_header: None,
             trusted_proxy_cidrs: Vec::new(),
             auth_limiter: Arc::new(AuthRateLimiter::default()),
             started: std::time::Instant::now(),
-            mcp_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            mcp_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             mcp_events: tokio::sync::broadcast::channel(64).0,
-        }
+        })
+    }
+
+    pub fn insert_mcp_session(&self, session_id: String) {
+        insert_mcp_session_with_limits(
+            &self.mcp_sessions,
+            session_id,
+            Instant::now(),
+            Self::MAX_MCP_SESSIONS,
+            Self::MCP_SESSION_TTL,
+        );
+    }
+
+    pub fn touch_mcp_session(&self, session_id: &str) -> bool {
+        touch_mcp_session_with_ttl(
+            &self.mcp_sessions,
+            session_id,
+            Instant::now(),
+            Self::MCP_SESSION_TTL,
+        )
+    }
+
+    pub fn remove_mcp_session(&self, session_id: &str) {
+        self.mcp_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
     }
 
     pub fn with_proxy_header(mut self, header: Option<String>) -> Self {
@@ -154,13 +185,272 @@ impl AppState {
             self.trusted_proxy_cidrs.clone()
         } else if self.trust_proxy_header.is_some() {
             vec![
-                "127.0.0.1/32".parse().expect("valid cidr"),
-                "::1/128".parse().expect("valid cidr"),
+                IpNet::from(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                IpNet::from(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
             ]
         } else {
             Vec::new()
         }
     }
+}
+
+fn insert_mcp_session_with_limits(
+    sessions: &std::sync::Mutex<HashMap<String, Instant>>,
+    session_id: String,
+    now: Instant,
+    max_sessions: usize,
+    ttl: Duration,
+) {
+    let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
+    if max_sessions == 0 {
+        guard.clear();
+        return;
+    }
+    while guard.len() >= max_sessions {
+        let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, ts)| *ts)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        guard.remove(&oldest_key);
+    }
+    guard.insert(session_id, now);
+}
+
+fn touch_mcp_session_with_ttl(
+    sessions: &std::sync::Mutex<HashMap<String, Instant>>,
+    session_id: &str,
+    now: Instant,
+    ttl: Duration,
+) -> bool {
+    let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
+    if let Some(ts) = guard.get_mut(session_id) {
+        *ts = now;
+        true
+    } else {
+        false
+    }
+}
+
+fn strip_host_port(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_string();
+        }
+        return trimmed;
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => {
+            host.to_string()
+        }
+        _ => trimmed,
+    }
+}
+
+fn is_loopback_host(raw: &str) -> bool {
+    let normalized = strip_host_port(raw);
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return true;
+    }
+    normalized
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn format_url_authority(url: &reqwest::Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    match url.port() {
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host),
+    }
+}
+
+fn host_matches_origin_url(host_header: &str, origin_url: &reqwest::Url) -> bool {
+    let Some(origin_host) = origin_url.host_str() else {
+        return false;
+    };
+    let origin_host_lower = origin_host.to_ascii_lowercase();
+    let origin_authority = match origin_url.port() {
+        Some(p) => format!("{origin_host_lower}:{p}"),
+        None => origin_host_lower.clone(),
+    };
+    let host_trimmed = host_header.trim().to_ascii_lowercase();
+    if host_trimmed == origin_authority {
+        return true;
+    }
+    if let Some(default_port) = origin_url.port_or_known_default() {
+        let with_default = format!("{origin_host_lower}:{default_port}");
+        if host_trimmed == with_default && origin_url.port().is_none() {
+            return true;
+        }
+        if host_trimmed == origin_host_lower && origin_url.port() == Some(default_port) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate `Host`, `Origin`, and `Sec-Fetch-Site` headers to block DNS rebinding
+/// and cross-origin browser attacks on `/mcp` and `/api/v1/*` while allowing
+/// CLI/MCP clients (absent `Origin`) and loopback/configured origins.
+pub fn validate_origin_and_host(
+    headers: &HeaderMap,
+    public_base_url: Option<&str>,
+) -> Result<(), Response> {
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        let Ok(sfs_str) = sfs.to_str() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "invalid Sec-Fetch-Site header" })),
+            )
+                .into_response());
+        };
+        if sfs_str.trim().eq_ignore_ascii_case("cross-site") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "cross-site request blocked" })),
+            )
+                .into_response());
+        }
+    }
+
+    let public_url = public_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| reqwest::Url::parse(s).ok());
+    let public_host = public_url
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(|h| h.to_ascii_lowercase());
+
+    let host_str = match headers.get("host") {
+        Some(h) => {
+            let Ok(raw) = h.to_str() else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "malformed Host header" })),
+                )
+                    .into_response());
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "empty Host header" })),
+                )
+                    .into_response());
+            }
+            let host_only = strip_host_port(trimmed);
+            let allowed_host = is_loopback_host(trimmed)
+                || public_host
+                    .as_deref()
+                    .is_some_and(|ph| strip_host_port(ph) == host_only);
+            if !allowed_host {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "invalid Host header" })),
+                )
+                    .into_response());
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    if let Some(origin_val) = headers.get("origin") {
+        let Ok(origin_raw) = origin_val.to_str() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "malformed Origin header" })),
+            )
+                .into_response());
+        };
+        let origin_trimmed = origin_raw.trim();
+        if origin_trimmed.is_empty() || origin_trimmed.eq_ignore_ascii_case("null") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Origin header not allowed" })),
+            )
+                .into_response());
+        }
+        let Ok(parsed_origin) = reqwest::Url::parse(origin_trimmed) else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "malformed Origin header" })),
+            )
+                .into_response());
+        };
+        if (parsed_origin.scheme() != "http" && parsed_origin.scheme() != "https")
+            || !parsed_origin.username().is_empty()
+            || parsed_origin.password().is_some()
+            || parsed_origin.query().is_some()
+            || parsed_origin.fragment().is_some()
+            || (parsed_origin.path() != "/" && !parsed_origin.path().is_empty())
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Origin header not allowed" })),
+            )
+                .into_response());
+        }
+        let Some(origin_host) = parsed_origin.host_str() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Origin header not allowed" })),
+            )
+                .into_response());
+        };
+        let matches_public = public_url.as_ref().is_some_and(|pu| {
+            pu.scheme().eq_ignore_ascii_case(parsed_origin.scheme())
+                && format_url_authority(pu) == format_url_authority(&parsed_origin)
+        });
+        let matches_host = host_str.is_some_and(|h| host_matches_origin_url(h, &parsed_origin));
+        let allowed = if host_str.is_some() {
+            matches_host || matches_public
+        } else {
+            is_loopback_host(origin_host) || matches_public
+        };
+        if !allowed {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "origin mismatch blocked" })),
+            )
+                .into_response());
+        }
+    }
+
+    Ok(())
+}
+
+async fn origin_host_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    if path == "/mcp" || path.starts_with("/mcp/") || path.starts_with("/api/v1/") {
+        let public_base = state.broker.policy().config().public_base_url.clone();
+        if let Err(resp) = validate_origin_and_host(req.headers(), public_base.as_deref()) {
+            return resp;
+        }
+    }
+    next.run(req).await
+}
+
+fn to_json_response<T: serde::Serialize>(val: T) -> Result<Json<Value>, Response> {
+    serde_json::to_value(val).map(Json).map_err(|e| {
+        tracing::error!(error = %e, "failed to serialize response");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "internal serialization error" })),
+        )
+            .into_response()
+    })
 }
 
 fn check_csrf_headers(headers: &HeaderMap) -> Result<(), Response> {
@@ -481,6 +771,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
+            origin_host_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             trusted_proxy_guard,
         ))
         .layer(axum::middleware::from_fn_with_state(
@@ -588,9 +882,7 @@ async fn api_accounts(
 ) -> Result<Json<Value>, Response> {
     let auth_id = check_auth(&state, &headers).await?;
     enforce_identity_scope(&auth_id, None, AccessMode::Metadata)?;
-    Ok(Json(
-        serde_json::to_value(state.broker.list_accounts().await).unwrap(),
-    ))
+    to_json_response(state.broker.list_accounts().await)
 }
 
 async fn ui_page() -> Response {
@@ -630,7 +922,7 @@ async fn api_status(
 ) -> Result<Json<Value>, Response> {
     check_auth(&state, &headers).await?;
     let st = state.broker.status().await;
-    Ok(Json(serde_json::to_value(st).unwrap()))
+    to_json_response(st)
 }
 
 async fn api_lock(
@@ -679,7 +971,7 @@ async fn api_vaults(
         .into_iter()
         .filter(|v| vault_allowed_by_identity(&id, &v.name, &v.uuid))
         .collect();
-    Ok(Json(serde_json::to_value(vaults).unwrap()))
+    to_json_response(vaults)
 }
 
 #[derive(Deserialize)]
@@ -937,7 +1229,7 @@ async fn api_get_item(
     if !params.reveal {
         redact_concealed(&mut item.details);
     }
-    Ok(Json(serde_json::to_value(item).unwrap()))
+    to_json_response(item)
 }
 
 #[derive(Deserialize)]
@@ -1191,7 +1483,7 @@ async fn api_list_leases(
     let auth_id = check_auth(&state, &headers).await?;
     authorize_admin_action(&state, &headers, &auth_id, "api_list_leases").await?;
     let leases = state.broker.policy().list_leases().await;
-    Ok(Json(serde_json::to_value(leases).unwrap()))
+    to_json_response(leases)
 }
 
 #[derive(Deserialize)]
@@ -1227,7 +1519,7 @@ async fn api_list_approvals(
     let auth_id = check_auth(&state, &headers).await?;
     authorize_admin_action(&state, &headers, &auth_id, "api_list_approvals").await?;
     let pending = state.broker.policy().list_pending().await;
-    Ok(Json(serde_json::to_value(pending).unwrap()))
+    to_json_response(pending)
 }
 
 #[derive(Deserialize)]
@@ -1497,7 +1789,7 @@ async fn api_audit_tail(
     let auth_id = check_auth(&state, &headers).await?;
     authorize_admin_action(&state, &headers, &auth_id, "api_audit_tail").await?;
     let entries = state.broker.policy().audit_tail(params.limit.min(500));
-    Ok(Json(serde_json::to_value(entries).unwrap()))
+    to_json_response(entries)
 }
 
 /// Streamable HTTP MCP JSON-RPC 2.0 endpoint (`POST /mcp`, single message or batch array).
@@ -1568,11 +1860,7 @@ async fn mcp_http(
         }
         if is_initialize && new_session.is_none() {
             let session_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
-            state
-                .mcp_sessions
-                .lock()
-                .unwrap()
-                .insert(session_id.clone());
+            state.insert_mcp_session(session_id.clone());
             new_session = Some(session_id);
         }
     }
@@ -1612,7 +1900,7 @@ async fn mcp_sse(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         )
             .into_response());
     };
-    if !state.mcp_sessions.lock().unwrap().contains(&session_id) {
+    if !state.touch_mcp_session(&session_id) {
         return Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "unknown or expired MCP session" })),
@@ -1651,7 +1939,7 @@ async fn mcp_delete_session(State(state): State<AppState>, headers: HeaderMap) -
         return resp;
     }
     if let Some(session_id) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-        state.mcp_sessions.lock().unwrap().remove(session_id);
+        state.remove_mcp_session(session_id);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1784,5 +2072,178 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_origin_and_host_enforces_dns_rebinding_and_origin() {
+        // Absent Origin + loopback Host -> allowed (CLI / MCP clients)
+        let mut h = HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("127.0.0.1:8787"));
+        assert!(validate_origin_and_host(&h, None).is_ok());
+
+        // Matching loopback Origin + Host -> allowed
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:8787"));
+        assert!(validate_origin_and_host(&h, None).is_ok());
+
+        // Cross-origin Origin -> rejected
+        h.insert(
+            "origin",
+            HeaderValue::from_static("https://evil.example.com"),
+        );
+        assert_eq!(
+            validate_origin_and_host(&h, None).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Origin: null -> rejected
+        h.insert("origin", HeaderValue::from_static("null"));
+        assert_eq!(
+            validate_origin_and_host(&h, None).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Sec-Fetch-Site: cross-site -> rejected even without Origin
+        let mut sfs = HeaderMap::new();
+        sfs.insert("host", HeaderValue::from_static("localhost:8787"));
+        sfs.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            validate_origin_and_host(&sfs, None).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // DNS-rebinding Host -> rejected
+        let mut rebind = HeaderMap::new();
+        rebind.insert(
+            "host",
+            HeaderValue::from_static("attacker.example.com:8787"),
+        );
+        assert_eq!(
+            validate_origin_and_host(&rebind, None)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Configured public_base_url Host + Origin -> allowed
+        let mut public = HeaderMap::new();
+        public.insert("host", HeaderValue::from_static("vault.example.com"));
+        public.insert(
+            "origin",
+            HeaderValue::from_static("https://vault.example.com"),
+        );
+        assert!(validate_origin_and_host(&public, Some("https://vault.example.com")).is_ok());
+    }
+
+    #[test]
+    fn mcp_sessions_cap_and_ttl_eviction() {
+        let sessions = std::sync::Mutex::new(HashMap::new());
+        let base = Instant::now();
+        let ttl = Duration::from_secs(60);
+
+        insert_mcp_session_with_limits(&sessions, "s1".into(), base, 2, ttl);
+        insert_mcp_session_with_limits(
+            &sessions,
+            "s2".into(),
+            base + Duration::from_secs(1),
+            2,
+            ttl,
+        );
+        assert_eq!(sessions.lock().unwrap().len(), 2);
+
+        // Inserting a 3rd session beyond cap evicts oldest ("s1")
+        insert_mcp_session_with_limits(
+            &sessions,
+            "s3".into(),
+            base + Duration::from_secs(2),
+            2,
+            ttl,
+        );
+        assert_eq!(sessions.lock().unwrap().len(), 2);
+        assert!(!sessions.lock().unwrap().contains_key("s1"));
+        assert!(sessions.lock().unwrap().contains_key("s2"));
+        assert!(sessions.lock().unwrap().contains_key("s3"));
+
+        // Touching before TTL keeps session alive and refreshes timestamp
+        assert!(touch_mcp_session_with_ttl(
+            &sessions,
+            "s2",
+            base + Duration::from_secs(50),
+            ttl
+        ));
+        // After TTL passes for s3 (at base+63), s3 expires while refreshed s2 survives
+        assert!(!touch_mcp_session_with_ttl(
+            &sessions,
+            "s3",
+            base + Duration::from_secs(63),
+            ttl
+        ));
+        assert!(touch_mcp_session_with_ttl(
+            &sessions,
+            "s2",
+            base + Duration::from_secs(63),
+            ttl
+        ));
+    }
+
+    #[tokio::test]
+    async fn router_blocks_bad_origin_and_host_on_mcp_and_api() {
+        let broker = VaultBroker::new(vec![], None);
+        let state = AppState::new(broker, Some("test-token".into())).unwrap();
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Bad Origin on /mcp -> 403
+        let bad_origin = client
+            .post(format!("http://{addr}/mcp"))
+            .header("origin", "https://evil.example.com")
+            .header("authorization", "Bearer test-token")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // DNS rebinding Host on /mcp -> 403
+        let bad_host = client
+            .post(format!("http://{addr}/mcp"))
+            .header("host", "evil.example.com:8787")
+            .header("authorization", "Bearer test-token")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        // DNS rebinding Host on /api/v1/status -> 403
+        let bad_api_host = client
+            .get(format!("http://{addr}/api/v1/status"))
+            .header("host", "evil.example.com")
+            .header("authorization", "Bearer test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_api_host.status(), StatusCode::FORBIDDEN);
+
+        // Valid CLI request (no Origin, loopback Host) -> 200
+        let valid_mcp = client
+            .post(format!("http://{addr}/mcp"))
+            .header("authorization", "Bearer test-token")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(valid_mcp.status(), StatusCode::OK);
+
+        srv.abort();
     }
 }

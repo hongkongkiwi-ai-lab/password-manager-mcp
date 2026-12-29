@@ -65,6 +65,69 @@ pub struct DaemonClient {
     http: reqwest::Client,
 }
 
+/// Maximum line length accepted by the stdio MCP proxy (2 MiB).
+pub const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// Read a single `\n`-delimited line without allocating more than `max_bytes`.
+/// When a line exceeds `max_bytes`, the remaining bytes up to the next `\n` (or EOF)
+/// are drained in-place and `BoundedLine::TooLong` is returned.
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(buf));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..pos];
+            if !exceeded {
+                if buf.len() + chunk.len() > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            reader.consume(pos + 1);
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(BoundedLine::Line(buf));
+        } else {
+            let len = available.len();
+            if !exceeded {
+                if buf.len() + len > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(available);
+                }
+            }
+            reader.consume(len);
+        }
+    }
+}
+
 impl DaemonClient {
     pub fn new(
         endpoint_str: &str,
@@ -140,32 +203,68 @@ impl DaemonClient {
 
     /// Run a newline-delimited MCP JSON-RPC 2.0 stdio proxy forwarding every line to the daemon's `POST /mcp`.
     pub async fn run_mcp_stdio_proxy(&self) -> std::io::Result<()> {
-        let stdin = BufReader::new(tokio::io::stdin());
+        let mut stdin = BufReader::new(tokio::io::stdin());
         let mut stdout = tokio::io::stdout();
-        let mut lines = stdin.lines();
 
-        while let Some(line) = lines.next_line().await? {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match self.post_mcp_raw(trimmed.as_bytes()).await {
-                Ok(Some(resp)) => {
-                    stdout.write_all(resp.as_bytes()).await?;
-                    stdout.write_all(b"\n").await?;
-                    stdout.flush().await?;
-                }
-                Ok(None) => {}
-                Err(e) => {
+        loop {
+            match read_bounded_line(&mut stdin, MAX_STDIO_LINE_BYTES).await? {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLong => {
                     let err_resp = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": null,
-                        "error": { "code": -32000, "message": format!("daemon proxy error: {e}") }
+                        "error": {
+                            "code": -32600,
+                            "message": format!(
+                                "JSON-RPC line exceeds maximum allowed size ({MAX_STDIO_LINE_BYTES} bytes)"
+                            ),
+                        }
                     });
                     let s = serde_json::to_string(&err_resp).unwrap_or_default();
                     stdout.write_all(s.as_bytes()).await?;
                     stdout.write_all(b"\n").await?;
                     stdout.flush().await?;
+                    continue;
+                }
+                BoundedLine::Line(raw_line) => {
+                    let line = match String::from_utf8(raw_line) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let err_resp = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": null,
+                                "error": { "code": -32700, "message": "Invalid UTF-8 in JSON-RPC request" }
+                            });
+                            let s = serde_json::to_string(&err_resp).unwrap_or_default();
+                            stdout.write_all(s.as_bytes()).await?;
+                            stdout.write_all(b"\n").await?;
+                            stdout.flush().await?;
+                            continue;
+                        }
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match self.post_mcp_raw(trimmed.as_bytes()).await {
+                        Ok(Some(resp)) => {
+                            stdout.write_all(resp.as_bytes()).await?;
+                            stdout.write_all(b"\n").await?;
+                            stdout.flush().await?;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let err_resp = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": null,
+                                "error": { "code": -32000, "message": format!("daemon proxy error: {e}") }
+                            });
+                            let s = serde_json::to_string(&err_resp).unwrap_or_default();
+                            stdout.write_all(s.as_bytes()).await?;
+                            stdout.write_all(b"\n").await?;
+                            stdout.flush().await?;
+                        }
+                    }
                 }
             }
         }
@@ -421,5 +520,27 @@ mod tests {
         let (status, body) = parse_http1_response(raw).unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, b"{\"ok\": true}");
+    }
+
+    #[tokio::test]
+    async fn bounded_stdio_line_rejects_oversized_and_recovers() {
+        let input = b"{\"ok\":1}\r\nxxxxxxxxxxxxxxxxxxxx\n{\"ok\":2}";
+        let mut reader = BufReader::new(&input[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 12).await.unwrap(),
+            BoundedLine::Line(b"{\"ok\":1}".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 12).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 12).await.unwrap(),
+            BoundedLine::Line(b"{\"ok\":2}".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 12).await.unwrap(),
+            BoundedLine::Eof
+        );
     }
 }

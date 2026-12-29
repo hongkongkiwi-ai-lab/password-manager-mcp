@@ -544,14 +544,14 @@ pub struct BitwardenClient {
 }
 
 impl BitwardenClient {
-    pub fn new(endpoints: BitwardenEndpoints) -> Self {
+    pub fn new(endpoints: BitwardenEndpoints) -> Result<Self> {
         Self::new_with_proxy(endpoints, &crate::proxy::ProxyConfig::from_env())
     }
 
     pub fn new_with_proxy(
         endpoints: BitwardenEndpoints,
         proxy: &crate::proxy::ProxyConfig,
-    ) -> Self {
+    ) -> Result<Self> {
         let builder = Client::builder()
             .user_agent("password-manager-mcp/0.4.0")
             .min_tls_version(reqwest::tls::Version::TLS_1_2)
@@ -560,14 +560,16 @@ impl BitwardenClient {
             .timeout(Duration::from_secs(30));
         let http = proxy
             .apply(builder)
-            .expect("valid proxy configuration")
+            .map_err(|e| OpError::Protocol(format!("invalid proxy configuration: {e}")))?
             .build()
-            .expect("failed to build Bitwarden HTTP client");
-        Self {
+            .map_err(|e| {
+                OpError::Protocol(format!("failed to build Bitwarden HTTP client: {e}"))
+            })?;
+        Ok(Self {
             endpoints,
             http,
             access_token: None,
-        }
+        })
     }
 
     pub fn endpoints(&self) -> &BitwardenEndpoints {

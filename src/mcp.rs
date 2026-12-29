@@ -7,6 +7,243 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+/// Truncate `s` in place so its UTF-8 byte length is at most `max_bytes`,
+/// backing off to a valid UTF-8 char boundary before appending `suffix`.
+pub fn truncate_utf8_bytes(s: &mut String, max_bytes: usize, suffix: &str) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.push_str(suffix);
+}
+
+const BLOCKED_ENV_FILENAMES: &[&str] = &[
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".profile",
+    "authorized_keys",
+    "authorized_keys2",
+    "known_hosts",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "crontab",
+    "sudoers",
+    "passwd",
+    "shadow",
+    "hosts",
+    ".gitconfig",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+];
+
+const BLOCKED_ENV_DIR_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".git", ".aws", ".kube"];
+
+const BLOCKED_ENV_ROOT_PREFIXES: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/boot",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/root",
+    "/System",
+    "/Library",
+    "/Applications",
+];
+
+fn check_blocked_env_components(path: &std::path::Path) -> Result<(), String> {
+    let path_str = path.to_string_lossy();
+    for prefix in BLOCKED_ENV_ROOT_PREFIXES {
+        if path_str == *prefix || path_str.starts_with(&format!("{prefix}/")) {
+            return Err(format!(
+                "refusing to write env file inside sensitive directory '{prefix}'"
+            ));
+        }
+    }
+    for comp in path.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            if BLOCKED_ENV_DIR_COMPONENTS
+                .iter()
+                .any(|blocked| s.eq_ignore_ascii_case(blocked))
+            {
+                return Err(format!(
+                    "refusing to write env file inside sensitive directory '{s}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a target path for `pm_write_env_file`, rejecting path traversal,
+/// null/control chars, sensitive system/shell/SSH destinations, and symlinks.
+/// Returns the canonicalized destination path (`canonical_parent.join(file_name)`).
+pub fn validate_env_file_path(path_str: &str) -> Result<std::path::PathBuf, String> {
+    if path_str.is_empty() {
+        return Err("path must not be empty".into());
+    }
+    if path_str.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("path must not contain null or control characters".into());
+    }
+    if path_str.ends_with('/') || path_str.ends_with('\\') {
+        return Err("path must name a file, not a directory".into());
+    }
+    let path = std::path::Path::new(path_str);
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("path traversal ('..') is not allowed in pm_write_env_file".into());
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "path must include a valid file name".to_string())?;
+    if file_name == "." || file_name == ".." {
+        return Err("invalid env file name".into());
+    }
+    if BLOCKED_ENV_FILENAMES
+        .iter()
+        .any(|blocked| file_name.eq_ignore_ascii_case(blocked))
+    {
+        return Err(format!(
+            "refusing to overwrite sensitive file '{file_name}'"
+        ));
+    }
+
+    check_blocked_env_components(path)?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to write env file through a symlink".into());
+        }
+        if meta.is_dir() {
+            return Err("env file destination is a directory".into());
+        }
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let mut cur = std::path::PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp);
+        if matches!(comp, std::path::Component::Normal(_))
+            && let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            #[cfg(target_os = "macos")]
+            let is_macos_root_symlink = matches!(cur.to_string_lossy().as_ref(), "/var" | "/tmp");
+            #[cfg(not(target_os = "macos"))]
+            let is_macos_root_symlink = false;
+            if !is_macos_root_symlink {
+                return Err(format!(
+                    "refusing to write env file under symlinked directory '{}'",
+                    cur.display()
+                ));
+            }
+        }
+    }
+
+    let canonical_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("parent directory does not exist or cannot be resolved: {e}"))?;
+    let canonical_dest = canonical_parent.join(file_name);
+    check_blocked_env_components(&canonical_dest)?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(&canonical_dest) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to write env file through a symlink".into());
+        }
+        if meta.is_dir() {
+            return Err("env file destination is a directory".into());
+        }
+    }
+
+    Ok(canonical_dest)
+}
+
+/// Atomically write `content` (zeroized on drop) to a validated env file path with `0600`
+/// permissions, executing blocking filesystem operations on Tokio's blocking thread pool.
+pub async fn write_env_file_atomic(
+    path_str: &str,
+    content: zeroize::Zeroizing<String>,
+) -> Result<std::path::PathBuf, String> {
+    let path_owned = path_str.to_string();
+    tokio::task::spawn_blocking(move || {
+        let dest = validate_env_file_path(&path_owned)?;
+        let tmp = dest.with_file_name(format!(
+            ".{}.tmp-{}",
+            dest.file_name().and_then(|n| n.to_str()).unwrap_or("env"),
+            uuid::Uuid::new_v4()
+        ));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW);
+            let mut f = opts
+                .open(&tmp)
+                .map_err(|e| format!("failed to open temp file: {e}"))?;
+            if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("failed to write env file: {e}"));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("failed to open temp file: {e}"))?;
+            if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("failed to write env file: {e}"));
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&dest)
+            && meta.file_type().is_symlink()
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("refusing to overwrite symlink destination".into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to move env file into place: {e}"));
+        }
+        Ok(dest)
+    })
+    .await
+    .map_err(|e| format!("env file write task failed: {e}"))?
+}
+
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
@@ -679,7 +916,8 @@ async fn dispatch_tool(
                 auth_id,
             )
             .await?;
-            Ok(serde_json::to_value(broker.list_accounts().await).unwrap())
+            Ok(serde_json::to_value(broker.list_accounts().await)
+                .map_err(|e| format!("serialization error: {e}"))?)
         }
         "pm_generate_password" => {
             let pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -765,7 +1003,7 @@ async fn dispatch_tool(
                 .get("url")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing required argument 'url'".to_string())?;
-            let (host, _port) = crate::webhook::resolve_and_validate_url(url, false)
+            let (host, addrs) = crate::webhook::resolve_and_validate_url(url, false)
                 .await
                 .map_err(|e| format!("URL blocked: {e}"))?;
             let allowed_hosts = &broker.policy().config().proxy_allowed_hosts;
@@ -807,14 +1045,13 @@ async fn dispatch_tool(
                 ),
                 None => None,
             };
-            let client = crate::proxy::apply_proxy(
-                reqwest::Client::builder()
-                    .user_agent("password-manager-mcp/0.4.0")
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(std::time::Duration::from_secs(15)),
+            let client = crate::webhook::build_pinned_client(
+                "password-manager-mcp/0.4.0",
+                &host,
+                &addrs,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(15),
             )
-            .map_err(|e| format!("http client proxy error: {e}"))?
-            .build()
             .map_err(|e| format!("http client error: {e}"))?;
             let req_method = reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|_| format!("invalid HTTP method: {method}"))?;
@@ -836,10 +1073,7 @@ async fn dispatch_tool(
                     text = text.replace(s, "[REDACTED]");
                 }
             }
-            if text.len() > 16384 {
-                text.truncate(16384);
-                text.push_str("...[truncated]");
-            }
+            truncate_utf8_bytes(&mut text, 16384, "...[truncated]");
             Ok(json!({ "status": status, "host": host, "body": text }))
         }
         "pm_write_env_file" => {
@@ -847,11 +1081,12 @@ async fn dispatch_tool(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing required argument 'path'".to_string())?;
+            validate_env_file_path(path_str)?;
             let entries = args
                 .get("entries")
                 .and_then(|v| v.as_object())
                 .ok_or_else(|| "missing required argument 'entries'".to_string())?;
-            let mut out = String::new();
+            let mut out = zeroize::Zeroizing::new(String::new());
             let mut count = 0usize;
             for (k, v) in entries {
                 if k.is_empty()
@@ -883,35 +1118,13 @@ async fn dispatch_tool(
                 out.push_str(&format!("{k}={resolved}\n"));
                 count += 1;
             }
-            let dest = std::path::Path::new(path_str);
-            let tmp = dest.with_file_name(format!(
-                ".{}.tmp-{}",
-                dest.file_name().and_then(|n| n.to_str()).unwrap_or("env"),
-                uuid::Uuid::new_v4()
-            ));
-            #[cfg(unix)]
-            {
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp)
-                    .map_err(|e| format!("failed to open temp file: {e}"))?;
-                f.write_all(out.as_bytes())
-                    .map_err(|e| format!("failed to write env file: {e}"))?;
-                f.sync_all()
-                    .map_err(|e| format!("failed to sync env file: {e}"))?;
-            }
-            #[cfg(not(unix))]
-            std::fs::write(&tmp, out.as_bytes())
-                .map_err(|e| format!("failed to write env file: {e}"))?;
-            std::fs::rename(&tmp, dest).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("failed to move env file into place: {e}")
-            })?;
-            Ok(json!({ "written": true, "path": path_str, "entries": count, "mode": "0600" }))
+            let written = write_env_file_atomic(path_str, out).await?;
+            Ok(json!({
+                "written": true,
+                "path": written.to_string_lossy(),
+                "entries": count,
+                "mode": "0600"
+            }))
         }
         "op_status" | "pm_status" => {
             authorize_tool(
@@ -928,7 +1141,8 @@ async fn dispatch_tool(
                 auth_id,
             )
             .await?;
-            Ok(serde_json::to_value(broker.status().await).unwrap())
+            Ok(serde_json::to_value(broker.status().await)
+                .map_err(|e| format!("serialization error: {e}"))?)
         }
         "op_list_vaults" | "pm_list_vaults" => {
             authorize_tool(
@@ -952,7 +1166,7 @@ async fn dispatch_tool(
                 .into_iter()
                 .filter(|v| vault_allowed_by_identity(auth_id, &v.name, &v.uuid))
                 .collect();
-            Ok(serde_json::to_value(vaults).unwrap())
+            Ok(serde_json::to_value(vaults).map_err(|e| format!("serialization error: {e}"))?)
         }
         "op_list_items" | "pm_list_items" => {
             authorize_tool(
@@ -1094,7 +1308,7 @@ async fn dispatch_tool(
             if !reveal {
                 redact_concealed(&mut item.details);
             }
-            Ok(serde_json::to_value(item).unwrap())
+            Ok(serde_json::to_value(item).map_err(|e| format!("serialization error: {e}"))?)
         }
         "op_read_field" => {
             let item_id = args
@@ -1352,7 +1566,8 @@ async fn dispatch_tool(
                 auth_id,
             )
             .await?;
-            Ok(serde_json::to_value(broker.policy().list_leases().await).unwrap())
+            Ok(serde_json::to_value(broker.policy().list_leases().await)
+                .map_err(|e| format!("serialization error: {e}"))?)
         }
         "op_revoke_leases" => {
             authorize_tool(
@@ -1397,7 +1612,8 @@ async fn dispatch_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(20)
                 .min(200) as usize;
-            Ok(serde_json::to_value(broker.policy().audit_tail(limit)).unwrap())
+            Ok(serde_json::to_value(broker.policy().audit_tail(limit))
+                .map_err(|e| format!("serialization error: {e}"))?)
         }
         "op_create_item" => {
             let vault_name =
@@ -1963,4 +2179,115 @@ pub async fn run_stdio(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_bytes_handles_multibyte_boundaries_without_panicking() {
+        let mut s = "🦀".repeat(5000);
+        truncate_utf8_bytes(&mut s, 16384, "...[truncated]");
+        assert!(s.ends_with("...[truncated]"));
+        assert!(std::str::from_utf8(s.as_bytes()).is_ok());
+
+        let mut cjk = "a中b".to_string();
+        truncate_utf8_bytes(&mut cjk, 2, "...");
+        assert_eq!(cjk, "a...");
+
+        let mut latin = "éé".to_string();
+        truncate_utf8_bytes(&mut latin, 3, "!");
+        assert_eq!(latin, "é!");
+
+        let mut short = "hello🦀".to_string();
+        truncate_utf8_bytes(&mut short, 100, "...");
+        assert_eq!(short, "hello🦀");
+    }
+
+    struct TestTempDir(std::path::PathBuf);
+    impl TestTempDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("pm-mcp-test-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validate_env_file_path_rejects_traversal_symlinks_and_sensitive_paths() {
+        let dir = TestTempDir::new();
+        let real_subdir = dir.path().join("app");
+        std::fs::create_dir_all(&real_subdir).unwrap();
+
+        assert!(validate_env_file_path("").is_err());
+        assert!(validate_env_file_path("../secret.env").is_err());
+        assert!(validate_env_file_path("/tmp/foo/../bar.env").is_err());
+        assert!(validate_env_file_path("/tmp/bad\0.env").is_err());
+        assert!(validate_env_file_path("/tmp/bad\n.env").is_err());
+        assert!(validate_env_file_path("/etc/environment").is_err());
+        assert!(validate_env_file_path(&format!("{}/.bashrc", real_subdir.display())).is_err());
+        assert!(validate_env_file_path(&format!("{}/.zshrc", real_subdir.display())).is_err());
+        assert!(
+            validate_env_file_path(&format!("{}/authorized_keys", real_subdir.display())).is_err()
+        );
+        let ssh_dir = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        assert!(validate_env_file_path(&format!("{}/config.env", ssh_dir.display())).is_err());
+
+        #[cfg(unix)]
+        {
+            let target_file = real_subdir.join("real.env");
+            std::fs::write(&target_file, "A=1\n").unwrap();
+            let link_file = real_subdir.join("link.env");
+            std::os::unix::fs::symlink(&target_file, &link_file).unwrap();
+            assert!(validate_env_file_path(link_file.to_str().unwrap()).is_err());
+
+            let link_dir = dir.path().join("link_dir");
+            std::os::unix::fs::symlink(&real_subdir, &link_dir).unwrap();
+            assert!(validate_env_file_path(link_dir.join("out.env").to_str().unwrap()).is_err());
+        }
+
+        let ok_path = real_subdir.join(".env.local");
+        assert!(validate_env_file_path(ok_path.to_str().unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn write_env_file_atomic_writes_0600_and_rejects_symlinks() {
+        let dir = TestTempDir::new();
+        let dest = dir.path().join(".env.test");
+        let content = zeroize::Zeroizing::new("API_KEY=secret123\n".to_string());
+        let written = write_env_file_atomic(dest.to_str().unwrap(), content)
+            .await
+            .expect("atomic env write succeeds");
+        assert_eq!(
+            std::fs::read_to_string(&written).unwrap(),
+            "API_KEY=secret123\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&written).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let link = dir.path().join(".env.link");
+            std::os::unix::fs::symlink(&written, &link).unwrap();
+            let err = write_env_file_atomic(
+                link.to_str().unwrap(),
+                zeroize::Zeroizing::new("X=1\n".to_string()),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+        }
+    }
 }

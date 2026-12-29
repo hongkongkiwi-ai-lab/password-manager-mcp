@@ -97,7 +97,7 @@ async fn end_to_end_snapshot_broker_mcp_and_http() {
     assert!(text.contains("ghp_demo_self_hosted_secret_token_12345"));
 
     // 2. Verify self-hosted HTTP + /mcp server with Bearer token
-    let state = AppState::new(broker.clone(), Some("secret-bearer-token".into()));
+    let state = AppState::new(broker.clone(), Some("secret-bearer-token".into())).unwrap();
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -358,7 +358,7 @@ async fn policy_session_lease_webhooks_ui_and_audit_end_to_end() {
         .await
         .unwrap();
 
-    let state = AppState::new(broker.clone(), Some("api-tok".into()));
+    let state = AppState::new(broker.clone(), Some("api-tok".into())).unwrap();
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -577,6 +577,7 @@ async fn multi_method_auth_and_signed_callback_end_to_end() {
         .unwrap();
 
     let state = AppState::new(broker.clone(), Some("admin-tok".into()))
+        .unwrap()
         .with_proxy_header(Some("Tailscale-User-Login".into()));
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -802,7 +803,7 @@ async fn daemon_client_http_uds_and_write_rotate_end_to_end() {
         .unwrap();
 
     // 1. Start HTTP daemon
-    let state = AppState::new(broker.clone(), Some("daemon-tok".into()));
+    let state = AppState::new(broker.clone(), Some("daemon-tok".into())).unwrap();
     let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1065,7 +1066,7 @@ async fn security_hardening_risk_guardrails_and_rich_items_end_to_end() {
         .await
         .unwrap();
 
-    let state = AppState::new(broker.clone(), Some("admin-tok".into()));
+    let state = AppState::new(broker.clone(), Some("admin-tok".into())).unwrap();
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1284,7 +1285,7 @@ async fn tcp_transport_blocks_blind_inject_and_rate_limits_auth() {
         .await
         .unwrap();
 
-    let state = AppState::new(broker.clone(), Some("s3cret-global-token".into()));
+    let state = AppState::new(broker.clone(), Some("s3cret-global-token".into())).unwrap();
     let app = build_router(state).layer(axum::Extension(TransportKind::Tcp));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1319,7 +1320,7 @@ async fn tcp_transport_blocks_blind_inject_and_rate_limits_auth() {
     );
 
     // 2. The same token still works over a trusted-local (UDS-equivalent) transport.
-    let local_state = AppState::new(broker, None);
+    let local_state = AppState::new(broker, None).unwrap();
     let local_app = build_router(local_state).layer(axum::Extension(TransportKind::Uds));
     let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local_addr = local_listener.local_addr().unwrap();
@@ -1582,7 +1583,7 @@ async fn mcp_2025_06_18_transport_features() {
         .unlock_from_snapshot(&auk, &snap, "mcp-transport")
         .await
         .unwrap();
-    let state = AppState::new(broker, Some("transport-tok".into()));
+    let state = AppState::new(broker, Some("transport-tok".into())).unwrap();
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
